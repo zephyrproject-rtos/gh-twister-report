@@ -1,0 +1,1141 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""
+gh twister-report — gh CLI extension for Zephyr twister CI artifacts.
+
+Downloads artifacts from the twister workflow (twister.json and twister.xml
+files), merges them into a single combined JSON file, and generates a failure
+report using the same analysis logic as scripts/ci/twister_report_analyzer.py.
+
+Installation:
+    ./scripts/ci/gh-twister-report/install.sh
+
+Usage examples:
+    gh twister-report --run-id 1234567890
+    gh twister-report --pr 12345
+    gh twister-report --branch main --long-summary
+    gh twister-report --no-download --artifacts-dir ./my-artifacts
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from collections import Counter
+from dataclasses import asdict, dataclass, field, is_dataclass
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+WORKFLOW_FILE = "twister.yaml"
+ARTIFACT_NAME_PREFIX = "Unit Test Results"
+
+# ---------------------------------------------------------------------------
+# Terminal / colour helpers
+# ---------------------------------------------------------------------------
+
+# Honour NO_COLOR (https://no-color.org/) and non-TTY output
+_COLOUR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+class C:
+    """ANSI colour codes — empty strings when colour is disabled."""
+
+    if _COLOUR:
+        RESET = "\033[0m"
+        BOLD = "\033[1m"
+        DIM = "\033[2m"
+        RED = "\033[31m"
+        GREEN = "\033[32m"
+        YELLOW = "\033[33m"
+        BLUE = "\033[34m"
+        CYAN = "\033[36m"
+        WHITE = "\033[37m"
+        BRED = "\033[91m"
+        BGREEN = "\033[92m"
+        BYELLOW = "\033[93m"
+        BBLUE = "\033[94m"
+        BCYAN = "\033[96m"
+        BWHITE = "\033[97m"
+        BG_RED = "\033[41m"
+        BG_GREEN = "\033[42m"
+        BG_YELLOW = "\033[43m"
+        BG_BLUE = "\033[44m"
+    else:
+        RESET = BOLD = DIM = ""
+        RED = GREEN = YELLOW = BLUE = CYAN = WHITE = ""
+        BRED = BGREEN = BYELLOW = BBLUE = BCYAN = BWHITE = ""
+        BG_RED = BG_GREEN = BG_YELLOW = BG_BLUE = ""
+
+
+def _tw() -> int:
+    """Return terminal width, defaulting to 100."""
+    try:
+        return min(shutil.get_terminal_size().columns, 120)
+    except Exception:
+        return 100
+
+
+def _bar(value: int, total: int, width: int, colour: str = "") -> str:
+    """Render a horizontal bar proportional to value/total."""
+    if total == 0:
+        filled = 0
+    else:
+        filled = max(0, min(width, round(value / total * width)))
+    bar = "█" * filled + "░" * (width - filled)
+    return f"{colour}{bar}{C.RESET}" if colour else bar
+
+
+# Status → colour mapping
+_STATUS_COLOUR = {
+    "passed": C.BGREEN,
+    "failed": C.BRED,
+    "error": C.BYELLOW,
+    "skipped": C.CYAN,
+    "filtered": C.DIM,
+    "blocked": C.YELLOW,
+}
+
+
+def _status_colour(status: str) -> str:
+    return _STATUS_COLOUR.get(status.lower(), C.WHITE)
+
+
+# ---------------------------------------------------------------------------
+# Visual summary renderer
+# ---------------------------------------------------------------------------
+
+
+def _hline(w: int, left: str = "├", mid: str = "─", right: str = "┤") -> str:
+    return left + mid * (w - 2) + right
+
+
+def _box_top(w: int) -> str:
+    return "┌" + "─" * (w - 2) + "┐"
+
+
+def _box_bot(w: int) -> str:
+    return "└" + "─" * (w - 2) + "┘"
+
+
+def _box_row(text: str, w: int, colour: str = "") -> str:
+    inner = w - 4
+    padded = text[:inner].ljust(inner)
+    return f"│ {colour}{padded}{C.RESET} │"
+
+
+def print_visual_summary(
+    run_id: str,
+    json_files: list[Path],
+    merged_path: Path,
+    merged_data: dict,
+    reports: "TwisterReports",
+    long_summary: bool = False,
+    show_platforms: bool = False,
+    show_failures: bool = False,
+    failures_limit: int = 50,
+    show_timing: bool = False,
+    timing_limit: int = 10,
+) -> None:
+    """Render the full visual report to stdout."""
+    tw = _tw()
+    testsuites = merged_data.get("testsuites", [])
+    total = len(testsuites)
+
+    # ── Header ──────────────────────────────────────────────────────────────
+    title = f"  TWISTER REPORT  —  run {run_id}  "
+    pad = max(0, tw - len(title) - 2)
+    print()
+    print(f"{C.BOLD}{C.BWHITE}{'━' * tw}{C.RESET}")
+    print(f"{C.BOLD}{C.BWHITE}{title}{'━' * pad}{C.RESET}")
+    print(f"{C.BOLD}{C.BWHITE}{'━' * tw}{C.RESET}")
+    print(
+        f"  {C.DIM}Artifacts:{C.RESET} {len(json_files)} subset(s)   "
+        f"{C.DIM}Total testsuites:{C.RESET} {C.BOLD}{total:,}{C.RESET}   "
+        f"{C.DIM}Merged JSON:{C.RESET} {merged_path}"
+    )
+    print()
+
+    # ── Status summary ───────────────────────────────────────────────────────
+    status_counts: Counter = Counter()
+    for ts in testsuites:
+        status_counts[ts.get("status", "unknown")] += 1
+
+    col_w = tw
+    bar_w = max(20, col_w - 32)
+
+    print(f"{C.BOLD}  STATUS SUMMARY{C.RESET}")
+    print("  " + _box_top(col_w - 2))
+
+    order = ["passed", "failed", "error", "skipped", "filtered", "blocked"]
+    all_statuses = order + [s for s in status_counts if s not in order]
+
+    for status in all_statuses:
+        count = status_counts.get(status, 0)
+        if count == 0:
+            continue
+        pct = count / total * 100 if total else 0
+        col = _status_colour(status)
+        bar = _bar(count, total, bar_w, col)
+        label = status.ljust(10)
+        row = f"{col}{C.BOLD}{label}{C.RESET}  {count:6,}  {pct:5.1f}%  {bar}"
+        print("  " + _box_row(row, col_w - 2))
+
+    print("  " + _box_bot(col_w - 2))
+    print()
+
+    # ── Timing statistics ─────────────────────────────────────────────────────
+    if show_timing:
+        print_timing_stats(testsuites, col_w, bar_w, limit=timing_limit)
+
+    # ── Failure breakdown ────────────────────────────────────────────────────
+    if not reports.errors.counters:
+        print(f"  {C.BGREEN}{C.BOLD}No failures found.{C.RESET}")
+        print()
+        return
+
+    failed_total = sum(
+        status_counts.get(s, 0) for s in ("failed", "error")
+    )
+
+    print(f"{C.BOLD}  FAILURE BREAKDOWN{C.RESET}  "
+          f"{C.BRED}{C.BOLD}{failed_total:,}{C.RESET} testsuite(s) with errors/failures")
+    print("  " + _box_top(col_w - 2))
+    print("  " + _box_row(
+        f"{'COUNT':>6}  {'REASON'}", col_w - 2, colour=f"{C.BOLD}{C.DIM}"
+    ))
+    print("  " + _hline(col_w - 2))
+
+    if long_summary:
+        _print_errors_tree(reports.errors, col_w, bar_w, failed_total)
+    else:
+        _print_top_errors(reports.errors, col_w, bar_w, failed_total)
+
+    print("  " + _box_bot(col_w - 2))
+    print()
+
+    # ── Platforms ────────────────────────────────────────────────────────────
+    if show_platforms and reports.platforms.counters:
+        _print_platforms_table(reports.platforms, col_w, bar_w, failed_total)
+
+    # ── Failing tests list ───────────────────────────────────────────────────
+    if show_failures:
+        _print_failing_tests(testsuites, col_w, limit=failures_limit)
+
+    # ── Footer ───────────────────────────────────────────────────────────────
+    print(f"{C.DIM}{'─' * tw}{C.RESET}")
+    # Outcome indicator
+    pass_count = status_counts.get("passed", 0)
+    if failed_total == 0:
+        verdict = f"{C.BG_GREEN}{C.BOLD}  ALL PASS  {C.RESET}"
+    elif pass_count == 0:
+        verdict = f"{C.BG_RED}{C.BOLD}  ALL FAIL  {C.RESET}"
+    else:
+        pct_pass = pass_count / total * 100 if total else 0
+        bg = C.BG_GREEN if pct_pass >= 90 else C.BG_YELLOW if pct_pass >= 70 else C.BG_RED
+        verdict = f"{bg}{C.BOLD}  {pct_pass:.1f}% passed  {C.RESET}"
+    print(f"  {verdict}  {C.DIM}passed={pass_count:,}  failed={failed_total:,}  "
+          f"total={total:,}{C.RESET}")
+    print()
+
+
+def _print_failing_tests(
+    testsuites: list,
+    col_w: int,
+    limit: int = 50,
+) -> None:
+    """Print a table of every testsuite that failed or errored."""
+    failures = [
+        ts for ts in testsuites
+        if ts.get("status") in ("failed", "error")
+    ]
+    if not failures:
+        return
+
+    total_fail = len(failures)
+    shown = failures if limit == 0 else failures[:limit]
+
+    # ── Dynamic column widths ────────────────────────────────────────────────
+    # Layout: │ PLATFORM │ TESTSUITE │ ST │ REASON │
+    # Fixed overhead: 2 outer + 3 inner separators of " │ " (3 chars each) = 11
+    overhead = 11
+    avail = max(40, col_w - overhead)
+    plat_w  = min(24, max(8,  int(avail * 0.20)))
+    stat_w  = 7
+    name_w  = int(avail * 0.40)
+    reas_w  = max(10, avail - plat_w - stat_w - name_w)
+
+    sep_top = (
+        "┌" + "─" * (plat_w + 2) + "┬"
+        + "─" * (name_w + 2) + "┬"
+        + "─" * (stat_w + 2) + "┬"
+        + "─" * (reas_w + 2) + "┐"
+    )
+    sep_mid = (
+        "├" + "─" * (plat_w + 2) + "┼"
+        + "─" * (name_w + 2) + "┼"
+        + "─" * (stat_w + 2) + "┼"
+        + "─" * (reas_w + 2) + "┤"
+    )
+    sep_bot = (
+        "└" + "─" * (plat_w + 2) + "┴"
+        + "─" * (name_w + 2) + "┴"
+        + "─" * (stat_w + 2) + "┴"
+        + "─" * (reas_w + 2) + "┘"
+    )
+
+    def row(plat, name, stat, reason, hdr=False):
+        col = f"{C.BOLD}{C.DIM}" if hdr else _status_colour(stat)
+        stat_str = stat[:stat_w].ljust(stat_w)
+        return (
+            f"│ {plat[:plat_w].ljust(plat_w)} "
+            f"│ {name[:name_w].ljust(name_w)} "
+            f"│ {col}{stat_str}{C.RESET} "
+            f"│ {reason[:reas_w].ljust(reas_w)} │"
+        )
+
+    caption = (
+        f"showing {len(shown):,} of {total_fail:,}"
+        if limit and total_fail > limit
+        else f"{total_fail:,} total"
+    )
+    print(f"{C.BOLD}  FAILING TESTS{C.RESET}  "
+          f"{C.BRED}{C.BOLD}{total_fail:,}{C.RESET} "
+          f"{C.DIM}({caption}){C.RESET}")
+    print("  " + sep_top)
+    print("  " + row("PLATFORM", "TESTSUITE", "STATUS", "REASON", hdr=True))
+    print("  " + sep_mid)
+    for ts in shown:
+        plat   = ts.get("platform") or ""
+        name   = ts.get("name") or ""
+        status = ts.get("status") or ""
+        reason = (ts.get("reason") or "").splitlines()[0]  # first line only
+        print("  " + row(plat, name, status, reason))
+    print("  " + sep_bot)
+    if limit and total_fail > limit:
+        print(
+            f"  {C.DIM}  … {total_fail - limit:,} more."
+            f" Use --failures-limit 0 to show all.{C.RESET}"
+        )
+    print()
+
+
+def _print_top_errors(errors: "Counters", col_w: int, bar_w: int, total: int, n: int = 15):
+    for key, value in errors.get_most_common(n=n).items():
+        count = value.quantity
+        pct = count / total * 100 if total else 0
+        bar = _bar(count, total, bar_w // 2, C.BRED)
+        label = key[:col_w - 26]
+        row = f"{C.BRED}{C.BOLD}{count:6,}{C.RESET}  {label:<{col_w - 26}}  {pct:4.1f}%  {bar}"
+        print("  " + _box_row(row, col_w - 2))
+
+
+def _print_errors_tree(errors: "Counters", col_w: int, bar_w: int, total: int, indent: int = 0):
+    for key, value in errors.counters.items():
+        count = value.quantity
+        pct = count / total * 100 if total else 0
+        bar = _bar(count, total, bar_w // 2, C.BRED if indent == 0 else C.YELLOW)
+        col = f"{C.BRED}{C.BOLD}" if indent == 0 else f"{C.YELLOW}"
+        prefix = "  " * indent
+        max_key = col_w - 28 - len(prefix)
+        label = key[:max(10, max_key)]
+        row = (
+            f"{col}{count:6,}{C.RESET}  {prefix}{label:<{max(10, max_key)}}  "
+            f"{pct:4.1f}%  {bar}"
+        )
+        print("  " + _box_row(row, col_w - 2))
+        if value.has_subcounters():
+            _print_errors_tree(value.subcounters, col_w, bar_w, total, indent + 1)
+
+
+def _fl(value) -> float:
+    """Parse a twister time field (string or number) into a float; 0.0 on failure."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Human-friendly duration: seconds under a minute, else H:MM:SS / M:SS."""
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    m, s = divmod(seconds, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m {s:02d}s"
+
+
+def _percentiles(values: list[float], ps: list[int]) -> dict:
+    """Return {p: value} nearest-rank percentiles for a sorted-able list."""
+    if not values:
+        return {p: 0.0 for p in ps}
+    s = sorted(values)
+    n = len(s)
+    out = {}
+    for p in ps:
+        idx = min(n - 1, max(0, int(round(p / 100 * n)) - 1))
+        out[p] = s[idx]
+    return out
+
+
+def print_timing_stats(
+    testsuites: list,
+    col_w: int,
+    bar_w: int,
+    limit: int = 10,
+) -> None:
+    """Render build/execution time statistics for all testsuites."""
+    builds = [_fl(ts.get("build_time")) for ts in testsuites]
+    execs = [_fl(ts.get("execution_time")) for ts in testsuites]
+    builds_nz = [b for b in builds if b > 0]
+    execs_nz = [e for e in execs if e > 0]
+
+    if not builds_nz and not execs_nz:
+        return
+
+    def _summary_rows(label: str, arr: list[float], colour: str):
+        rows = []
+        if not arr:
+            rows.append(f"{colour}{C.BOLD}{label:<10}{C.RESET}  {C.DIM}no data{C.RESET}")
+            return rows
+        n = len(arr)
+        total = sum(arr)
+        mean = total / n
+        pct = _percentiles(arr, [50, 90, 95, 99])
+        rows.append(
+            f"{colour}{C.BOLD}{label:<10}{C.RESET}  n={n:<6,}  "
+            f"total {C.BOLD}{_fmt_duration(total):>10}{C.RESET}  "
+            f"mean {mean:6.1f}s  max {max(arr):7.1f}s"
+        )
+        rows.append(
+            f"{C.DIM}            p50 {pct[50]:6.1f}s   p90 {pct[90]:6.1f}s   "
+            f"p95 {pct[95]:6.1f}s   p99 {pct[99]:6.1f}s{C.RESET}"
+        )
+        return rows
+
+    print(f"{C.BOLD}  TIMING STATISTICS{C.RESET}")
+    print("  " + _box_top(col_w - 2))
+    for r in _summary_rows("build", builds_nz, C.BBLUE):
+        print("  " + _box_row(r, col_w - 2))
+    for r in _summary_rows("execution", execs_nz, C.BCYAN):
+        print("  " + _box_row(r, col_w - 2))
+    print("  " + _box_bot(col_w - 2))
+    print()
+
+    # ── Per-architecture breakdown ────────────────────────────────────────────
+    arch_agg: dict = {}
+    for ts in testsuites:
+        a = ts.get("arch") or "unknown"
+        acc = arch_agg.setdefault(a, [0, 0.0, 0.0])
+        acc[0] += 1
+        acc[1] += _fl(ts.get("build_time"))
+        acc[2] += _fl(ts.get("execution_time"))
+
+    if arch_agg:
+        max_build = max(v[1] for v in arch_agg.values()) or 1
+        print(f"{C.BOLD}  BUILD TIME BY ARCH{C.RESET}")
+        print("  " + _box_top(col_w - 2))
+        header = f"{'ARCH':<10}{'COUNT':>7}  {'BUILD':>10}  {'EXEC':>9}"
+        print("  " + _box_row(header, col_w - 2, colour=f"{C.BOLD}{C.DIM}"))
+        print("  " + _hline(col_w - 2))
+        for a, (c, b, e) in sorted(arch_agg.items(), key=lambda x: -x[1][1]):
+            bar = _bar(int(b), int(max_build), bar_w // 2, C.BBLUE)
+            row = (
+                f"{C.BOLD}{a:<10}{C.RESET}{c:>7,}  "
+                f"{_fmt_duration(b):>10}  {_fmt_duration(e):>9}  {bar}"
+            )
+            print("  " + _box_row(row, col_w - 2))
+        print("  " + _box_bot(col_w - 2))
+        print()
+
+    # ── Slowest builds / executions ───────────────────────────────────────────
+    if limit > 0:
+        def _slowest(field: str, title: str, colour: str):
+            ranked = sorted(testsuites, key=lambda t: -_fl(t.get(field)))
+            ranked = [t for t in ranked if _fl(t.get(field)) > 0][:limit]
+            if not ranked:
+                return
+            print(f"{C.BOLD}  SLOWEST {title}{C.RESET}  {C.DIM}(top {len(ranked)}){C.RESET}")
+            print("  " + _box_top(col_w - 2))
+            for t in ranked:
+                dur = _fl(t.get(field))
+                name = (t.get("name") or "")[: col_w - 34]
+                plat = (t.get("platform") or "")[:24]
+                row = (
+                    f"{colour}{C.BOLD}{dur:8.1f}s{C.RESET}  "
+                    f"{name:<{col_w - 34}}  {C.DIM}{plat}{C.RESET}"
+                )
+                print("  " + _box_row(row, col_w - 2))
+            print("  " + _box_bot(col_w - 2))
+            print()
+
+        _slowest("build_time", "BUILDS", C.BBLUE)
+        _slowest("execution_time", "EXECUTIONS", C.BCYAN)
+
+
+def _print_platforms_table(platforms: "Counters", col_w: int, bar_w: int, total: int):
+    print(f"{C.BOLD}  TOP FAILING PLATFORMS{C.RESET}")
+    print("  " + _box_top(col_w - 2))
+    print("  " + _box_row(
+        f"{'COUNT':>6}  {'PLATFORM'}", col_w - 2, colour=f"{C.BOLD}{C.DIM}"
+    ))
+    print("  " + _hline(col_w - 2))
+    sorted_plats = sorted(
+        platforms.counters.items(), key=lambda x: x[1].quantity, reverse=True
+    )
+    for key, value in sorted_plats[:20]:
+        count = value.quantity
+        pct = count / total * 100 if total else 0
+        bar = _bar(count, total, bar_w // 2, C.BYELLOW)
+        label = key[:col_w - 26]
+        row = (
+            f"{C.BYELLOW}{C.BOLD}{count:6,}{C.RESET}  {label:<{col_w - 26}}  "
+            f"{pct:4.1f}%  {bar}"
+        )
+        print("  " + _box_row(row, col_w - 2))
+    print("  " + _box_bot(col_w - 2))
+    print()
+
+
+# ---------------------------------------------------------------------------
+# Inline analysis logic (mirrors scripts/ci/twister_report_analyzer.py)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TestCollection:
+    quantity: int = 0
+    tests: list = field(default_factory=list)
+    subcounters: "Counters" = field(default_factory=lambda: Counters())
+
+    def append(self, test: str = ""):
+        self.quantity += 1
+        if test:
+            self.tests.append(test)
+
+    def has_subcounters(self):
+        return bool(self.subcounters.counters)
+
+
+@dataclass
+class Counters:
+    counters: dict = field(default_factory=dict)
+
+    def add_counter(self, key: str, test: str = "") -> None:
+        self.counters[key] = self.counters.get(key, TestCollection())
+        self.counters[key].append(test)
+
+    def print_counters(self, indent: int = 0):
+        for key, value in self.counters.items():
+            print(f'{" " * indent}{value.quantity:4}    {key}')
+            if value.has_subcounters():
+                value.subcounters.print_counters(indent + 4)
+
+    def sort_by_quantity(self):
+        self.counters = dict(
+            sorted(self.counters.items(), key=lambda item: item[1].quantity, reverse=True)
+        )
+        for value in self.counters.values():
+            if value.has_subcounters():
+                value.subcounters.sort_by_quantity()
+
+    def get_next_entry(self, depth: int = 0, max_depth: int = 10):
+        for key, value in self.counters.items():
+            yield depth, value.quantity, key, ", ".join(value.tests[0:100])
+            if value.has_subcounters() and depth < max_depth:
+                yield from value.subcounters.get_next_entry(depth + 1, max_depth)
+
+    def _flatten(self):
+        for key, value in self.counters.items():
+            if value.has_subcounters():
+                yield from value.subcounters._flatten()
+            else:
+                yield key, value
+
+    def get_most_common(self, n: int = 10):
+        return dict(
+            sorted(self._flatten(), key=lambda item: item[1].quantity, reverse=True)[:n]
+        )
+
+
+class TwisterReports:
+    def __init__(self):
+        self.status: Counters = Counters()
+        self.errors: Counters = Counters()
+        self.platforms: Counters = Counters()
+
+    def parse_report(self, json_filename):
+        logger.info(f"Process {json_filename}")
+        with open(json_filename) as fh:
+            json_data = json.load(fh)
+        for ts in json_data.get("testsuites", []):
+            self.parse_statuses(ts)
+        for ts in json_data.get("testsuites", []):
+            self.parse_testsuite(ts)
+
+    def parse_statuses(self, testsuite):
+        ts_status = testsuite.get("status", "no status in testsuite")
+        self.status.add_counter(ts_status)
+        for tc in testsuite.get("testcases", []):
+            tc_status = tc.get("status")
+            self.status.counters[ts_status].subcounters.add_counter(tc_status)
+
+    def parse_testsuite(self, testsuite):
+        ts_status = testsuite.get("status") or "no status in testsuite"
+        if ts_status not in ("error", "failed"):
+            return
+        ts_platform = testsuite.get("platform") or "Unknown platform"
+        self.platforms.add_counter(ts_platform)
+        ts_reason = testsuite.get("reason") or "Unknown reason"
+        ts_log = testsuite.get("log")
+        test_identifier = f'{testsuite.get("platform")}:{testsuite.get("name")}'
+        if ts_reason.startswith("CMake build failure"):
+            reason = "CMake build failure"
+            self.errors.add_counter(reason)
+            error_key = ts_reason.split(reason, 1)[-1].lstrip(" -")
+            if not error_key:
+                error_key = self._parse_cmake_build_failure(ts_log)
+            self.errors.counters[reason].subcounters.add_counter(error_key, test_identifier)
+            ts_reason = reason
+        elif ts_reason.startswith("Build failure"):
+            reason = "Build failure"
+            self.errors.add_counter(reason)
+            error_key = ts_reason.split(reason, 1)[-1].lstrip(" -")
+            if not error_key:
+                error_key = self._parse_build_failure(ts_log)
+            self.errors.counters[reason].subcounters.add_counter(error_key, test_identifier)
+            ts_reason = reason
+        else:
+            self.errors.add_counter(ts_reason)
+        for tc in testsuite.get("testcases", []):
+            tc_reason = tc.get("reason")
+            tc_log = tc.get("log")
+            if tc_reason and tc_log:
+                self.errors.counters[ts_reason].subcounters.add_counter(
+                    tc_reason, test_identifier
+                )
+        if not self.errors.counters[ts_reason].has_subcounters():
+            self.errors.counters[ts_reason].tests.append(test_identifier)
+
+    def _parse_cmake_build_failure(self, log: str | None) -> str:
+        if not log:
+            return "No matching CMake error pattern found"
+        last_warning = "no warning found"
+        lines = log.splitlines()
+        for i, line in enumerate(lines):
+            if "warning: " in line:
+                last_warning = line
+            elif "devicetree error: " in line:
+                return "devicetree error"
+            elif "fatal error: " in line:
+                return line[line.index("fatal error: "):].strip()
+            elif "error: " in line:
+                if "undefined symbol" in last_warning:
+                    return last_warning[last_warning.index("undefined symbol"):].strip()
+                return last_warning
+            elif "CMake Error at" in line:
+                for next_line in lines[i + 1:]:
+                    if next_line.strip():
+                        return line + " " + next_line
+                return line
+        return "No matching CMake error pattern found"
+
+    def _parse_build_failure(self, log: str | None) -> str:
+        if not log:
+            return "No matching build error pattern found"
+        last_warning = ""
+        lines = log.splitlines()
+        for i, line in enumerate(lines):
+            if "undefined reference" in line:
+                return line[line.index("undefined reference"):].strip()
+            elif "error: ld returned" in line:
+                if last_warning:
+                    return last_warning
+                elif i > 0 and "overflowed by" in lines[i - 1]:
+                    return "ld.bfd: region overflowed"
+                elif i > 0 and "ld.bfd: warning: " in lines[i - 1]:
+                    return "ld.bfd:" + lines[i - 1].split("ld.bfd:", 1)[-1]
+                return line
+            elif "error: " in line:
+                return line[line.index("error: "):].strip()
+            elif ": in function " in line:
+                last_warning = line[line.index("in function"):].strip()
+        return "No matching build error pattern found"
+
+    def sort_counters(self):
+        self.status.sort_by_quantity()
+        self.platforms.sort_by_quantity()
+        self.errors.sort_by_quantity()
+
+
+class EnhancedJSONEncoder(json.JSONEncoder):
+    def default(self, o):
+        if is_dataclass(o):
+            return asdict(o)
+        return super().default(o)
+
+
+# ---------------------------------------------------------------------------
+# gh CLI helpers
+# ---------------------------------------------------------------------------
+
+
+def gh(*args, check=True, capture=True):
+    """Run a gh CLI sub-command and return its stdout as a string."""
+    cmd = ["gh"] + list(args)
+    logger.debug("Running: %s", " ".join(cmd))
+    result = subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        capture_output=capture,
+    )
+    return result.stdout.strip() if capture else None
+
+
+def gh_json(*args):
+    """Run gh with --json flag and return parsed JSON."""
+    raw = gh(*args)
+    return json.loads(raw) if raw else []
+
+
+def resolve_run_id(args) -> str:
+    """Determine the workflow run ID from CLI options."""
+    if args.run_id:
+        return str(args.run_id)
+
+    repo_flag = ["--repo", args.repo] if args.repo else []
+
+    if args.pr:
+        logger.info("Looking up latest twister run for PR #%s …", args.pr)
+        try:
+            pr_info = gh_json(
+                "pr", "view", str(args.pr),
+                "--json", "headRefOid,headRefName,number",
+                *repo_flag,
+            )
+        except subprocess.CalledProcessError as exc:
+            sys.exit(f"ERROR: Could not fetch PR #{args.pr}: {exc}")
+
+        head_sha = pr_info.get("headRefOid", "")
+        head_branch = pr_info.get("headRefName", "")
+
+        if not head_sha:
+            sys.exit(f"ERROR: Could not determine head SHA for PR #{args.pr}")
+
+        # Search by exact commit SHA — reliable for both same-repo branches and forks.
+        logger.info("Searching for twister runs on commit %s …", head_sha[:12])
+        try:
+            runs = gh_json(
+                "run", "list",
+                "--workflow", WORKFLOW_FILE,
+                "--commit", head_sha,
+                "--json", "databaseId,status,conclusion,event,displayTitle",
+                "--limit", "10",
+                *repo_flag,
+            )
+        except subprocess.CalledProcessError as exc:
+            sys.exit(f"ERROR: gh run list failed: {exc}")
+
+        if runs:
+            run_id = str(runs[0]["databaseId"])
+            logger.info(
+                "Found run %s for PR #%s (commit %s)", run_id, args.pr, head_sha[:12]
+            )
+            return run_id
+
+        # Fallback: search by branch name with a generous limit in case the commit
+        # SHA lookup returned nothing (e.g. older gh versions without --commit support).
+        logger.info(
+            "No run found by SHA, falling back to branch '%s' …", head_branch
+        )
+        try:
+            runs = gh_json(
+                "run", "list",
+                "--workflow", WORKFLOW_FILE,
+                "--branch", head_branch,
+                "--json", "databaseId,headSha,status,conclusion",
+                "--limit", "50",
+                *repo_flag,
+            )
+        except subprocess.CalledProcessError as exc:
+            sys.exit(f"ERROR: gh run list (branch fallback) failed: {exc}")
+
+        for run in runs:
+            if run.get("headSha", "").startswith(head_sha[:12]):
+                run_id = str(run["databaseId"])
+                logger.info(
+                    "Found run %s for PR #%s via branch fallback", run_id, args.pr
+                )
+                return run_id
+
+        sys.exit(
+            f"ERROR: No twister workflow run found for PR #{args.pr}\n"
+            f"       head SHA:    {head_sha}\n"
+            f"       head branch: {head_branch}\n"
+            f"       Tip: pass --run-id <id> to specify the run directly."
+        )
+
+    branch = args.branch or "main"
+
+    if args.scheduled:
+        logger.info(
+            "Looking up latest scheduled twister run on branch '%s' …", branch
+        )
+        try:
+            runs = gh_json(
+                "run", "list",
+                "--workflow", WORKFLOW_FILE,
+                "--event", "schedule",
+                "--branch", branch,
+                "--json", "databaseId,status,conclusion,createdAt",
+                "--limit", "10",
+                *repo_flag,
+            )
+        except subprocess.CalledProcessError as exc:
+            sys.exit(f"ERROR: gh run list failed: {exc}")
+
+        if not runs:
+            sys.exit(
+                f"ERROR: No scheduled twister runs found on branch '{branch}'.\n"
+                f"       Scheduled runs only exist on the main repo "
+                f"(zephyrproject-rtos/zephyr).\n"
+                f"       Pass --repo zephyrproject-rtos/zephyr if needed."
+            )
+
+        run_id = str(runs[0]["databaseId"])
+        created = runs[0].get("createdAt", "unknown date")
+        logger.info(
+            "Using latest scheduled run %s on '%s' (created %s)",
+            run_id, branch, created,
+        )
+        return run_id
+
+    logger.info("Looking up latest twister run on branch '%s' …", branch)
+    try:
+        runs = gh_json(
+            "run", "list",
+            "--workflow", WORKFLOW_FILE,
+            "--branch", branch,
+            "--json", "databaseId,status,conclusion",
+            "--limit", "5",
+            *repo_flag,
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"ERROR: gh run list failed: {exc}")
+
+    if not runs:
+        sys.exit(f"ERROR: No twister workflow runs found on branch '{branch}'")
+
+    run_id = str(runs[0]["databaseId"])
+    logger.info("Using latest run %s on branch '%s'", run_id, branch)
+    return run_id
+
+
+# ---------------------------------------------------------------------------
+# Artifact download
+# ---------------------------------------------------------------------------
+
+
+RUN_ID_FILE = ".run_id"
+
+
+def download_artifacts(run_id: str, dest_dir: Path, repo: str | None) -> list[Path]:
+    """Download 'Unit Test Results (Subset N)' artifacts into dest_dir."""
+    repo_flag = ["--repo", repo] if repo else []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Downloading artifacts for run %s into %s …", run_id, dest_dir)
+    try:
+        gh(
+            "run", "download", run_id,
+            "--pattern", f"{ARTIFACT_NAME_PREFIX}*",
+            "--dir", str(dest_dir),
+            *repo_flag,
+            capture=False,
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"ERROR: Artifact download failed: {exc}")
+
+    # Persist the run ID so subsequent invocations can display it without re-downloading
+    (dest_dir / RUN_ID_FILE).write_text(run_id)
+
+    artifact_dirs = [p for p in dest_dir.iterdir() if p.is_dir()]
+    logger.info("Downloaded %d artifact(s)", len(artifact_dirs))
+    return artifact_dirs
+
+
+def cached_run_id(artifacts_dir: Path) -> str | None:
+    """Return the run ID stored by a previous download, or None."""
+    marker = artifacts_dir / RUN_ID_FILE
+    if marker.exists():
+        return marker.read_text().strip() or None
+    return None
+
+
+def has_cached_artifacts(artifacts_dir: Path) -> bool:
+    """Return True when artifacts_dir exists and contains at least one twister.json."""
+    if not artifacts_dir.is_dir():
+        return False
+    return any(artifacts_dir.rglob("twister.json"))
+
+
+# ---------------------------------------------------------------------------
+# JSON / XML collection and merge
+# ---------------------------------------------------------------------------
+
+
+def collect_json_files(artifact_dirs: list[Path]) -> list[Path]:
+    files = []
+    for d in artifact_dirs:
+        files.extend(d.rglob("twister.json"))
+    return files
+
+
+def collect_xml_files(artifact_dirs: list[Path]) -> list[Path]:
+    files = []
+    for d in artifact_dirs:
+        files.extend(d.rglob("twister.xml"))
+    return files
+
+
+def merge_json_files(json_files: list[Path], output_path: Path) -> dict:
+    """Merge multiple twister.json files — concatenate 'testsuites' arrays."""
+    merged: dict = {}
+    total_suites: list = []
+    for json_file in json_files:
+        logger.info("Merging %s", json_file)
+        with open(json_file) as fh:
+            data = json.load(fh)
+        if not merged:
+            merged = {k: v for k, v in data.items() if k != "testsuites"}
+        total_suites.extend(data.get("testsuites", []))
+    merged["testsuites"] = total_suites
+    with open(output_path, "w") as fh:
+        json.dump(merged, fh, indent=2)
+    logger.info("Merged %d JSON file(s) → %s", len(json_files), output_path)
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Output helpers (JSON / CSV / Markdown)
+# ---------------------------------------------------------------------------
+
+
+def dump_to_json(filename: Path, data: dict):
+    with open(filename, "w") as fh:
+        json.dump(data, fh, indent=4, cls=EnhancedJSONEncoder)
+    logger.info("Report saved to %s", filename)
+
+
+def dump_to_csv(filename: Path, data: Counters):
+    with open(filename, "w", newline="") as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(["Depth", "Counter", "Key", "Tests"])
+        for row in data.get_next_entry():
+            writer.writerow(row)
+    logger.info("CSV report saved to %s", filename)
+
+
+def dump_markdown_table(filename: Path, data: Counters, max_depth: int = 2):
+    with open(filename, "w", newline="") as fh:
+        for depth, quantity, key, _ in data.get_next_entry(max_depth=max_depth):
+            if depth == 0:
+                fh.write("\n")
+            fh.write(f"| {quantity:4} | {key} |\n")
+            if depth == 0:
+                fh.write("|-------|------|\n")
+    logger.info("Markdown table saved to %s", filename)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def create_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gh twister-report",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+        description="Download twister CI artifacts and generate a failure report.",
+        epilog=textwrap.dedent(
+            """
+            Examples:
+              gh twister-report --run-id 1234567890
+              gh twister-report --pr 12345
+              gh twister-report --scheduled
+              gh twister-report --scheduled --branch v4.2-branch
+              gh twister-report --branch main --long-summary
+              gh twister-report --no-download --timing
+              gh twister-report --no-download --artifacts-dir ./my-artifacts
+            """
+        ),
+    )
+
+    src = parser.add_argument_group("run selection (mutually exclusive)")
+    src_ex = src.add_mutually_exclusive_group()
+    src_ex.add_argument("--run-id", metavar="ID",
+                        help="GitHub Actions workflow run ID")
+    src_ex.add_argument("--pr", metavar="NUMBER", type=int,
+                        help="PR number; uses the most recent twister run for that PR")
+    src_ex.add_argument("--scheduled", action="store_true",
+                        help="Use the most recent scheduled (weekly) twister run")
+
+    src.add_argument("--branch", metavar="NAME",
+                     help="Branch to search; used with --scheduled or as the run source "
+                          "when no other selector is given (default: main)")
+
+    dl = parser.add_argument_group("download options")
+    dl.add_argument("--repo", metavar="OWNER/REPO",
+                    help="GitHub repository (default: current repo detected by gh)")
+    dl.add_argument("--artifacts-dir", metavar="DIR", default="twister-artifacts",
+                    help="Directory to download/read artifacts (default: twister-artifacts)")
+    dl.add_argument("--no-download", action="store_true",
+                    help="Skip download; use artifacts already present in --artifacts-dir")
+    dl.add_argument("--force-download", action="store_true",
+                    help="Wipe --artifacts-dir and re-download even if a cached copy exists")
+
+    out = parser.add_argument_group("output options")
+    out.add_argument("--merged-json", metavar="FILE", default="twister_merged.json",
+                     help="Path for the merged twister JSON (default: twister_merged.json)")
+    out.add_argument("--output", metavar="FILE", default="twister_report_summary.json",
+                     help="Path for the analysis summary JSON (default: twister_report_summary.json)")
+    out.add_argument("--output-csv", metavar="FILE",
+                     help="Also write a CSV error summary to this file")
+    out.add_argument("--output-md", metavar="FILE",
+                     help="Also write a Markdown error table to this file")
+    out.add_argument("--long-summary", action="store_true",
+                     help="Show all matched errors grouped by reason (default: top-15)")
+    out.add_argument("--platforms", action="store_true",
+                     help="Show error counts grouped by platform")
+    out.add_argument("--failures", action="store_true",
+                     help="Show a table of every failing/erroring testsuite")
+    out.add_argument("--failures-limit", metavar="N", type=int, default=50,
+                     help="Max failing tests to display; 0 = unlimited (default: 50)")
+    out.add_argument("--timing", action="store_true",
+                     help="Show build/execution time statistics (totals, percentiles, "
+                          "per-arch breakdown, slowest tests)")
+    out.add_argument("--timing-limit", metavar="N", type=int, default=10,
+                     help="Max slowest build/exec tests to display; 0 = hide list "
+                          "(default: 10)")
+    out.add_argument("--no-color", action="store_true",
+                     help="Disable coloured output")
+
+    parser.add_argument("-ll", "--log-level", type=str.upper, default="WARNING",
+                        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+                        help="Logging verbosity (default: WARNING)")
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main():
+    parser = create_parser()
+    args = parser.parse_args()
+
+    logging.basicConfig(level=args.log_level, format="%(levelname)-8s:  %(message)s")
+
+    # Allow --no-color to override TTY detection at runtime
+    if args.no_color:
+        global _COLOUR
+        _COLOUR = False
+        for attr in vars(C):
+            if not attr.startswith("_"):
+                setattr(C, attr, "")
+
+    artifacts_dir = Path(args.artifacts_dir)
+
+    if args.no_download:
+        if not artifacts_dir.exists():
+            sys.exit(f"ERROR: --no-download set but '{artifacts_dir}' does not exist")
+        artifact_dirs = [p for p in artifacts_dir.iterdir() if p.is_dir()]
+        run_id = cached_run_id(artifacts_dir) or args.run_id or "local"
+        logger.info(
+            "Using existing artifacts in %s (%d dir(s))", artifacts_dir, len(artifact_dirs)
+        )
+    else:
+        # Always resolve the target run ID first so we can compare against the cache.
+        run_id = resolve_run_id(args)
+        cached = cached_run_id(artifacts_dir)
+
+        if not args.force_download and cached == run_id and has_cached_artifacts(artifacts_dir):
+            artifact_dirs = [p for p in artifacts_dir.iterdir() if p.is_dir()]
+            print(
+                f"{C.DIM}Using cached artifacts for run {run_id}. "
+                f"Pass --force-download to re-download.{C.RESET}"
+            )
+        else:
+            if cached and cached != run_id:
+                print(
+                    f"{C.DIM}Cached run {cached} differs from requested run {run_id} "
+                    f"— re-downloading.{C.RESET}"
+                )
+            if artifacts_dir.exists():
+                logger.info("Removing stale artifacts dir …")
+                shutil.rmtree(artifacts_dir)
+            artifact_dirs = download_artifacts(run_id, artifacts_dir, args.repo)
+
+    json_files = collect_json_files(artifact_dirs)
+    if not json_files:
+        sys.exit("ERROR: No twister.json files found in downloaded artifacts")
+
+    xml_files = collect_xml_files(artifact_dirs)
+    logger.info(
+        "Found %d twister.json and %d twister.xml file(s)", len(json_files), len(xml_files)
+    )
+
+    merged_path = Path(args.merged_json)
+    merged_data = merge_json_files(json_files, merged_path)
+
+    reports = TwisterReports()
+    reports.parse_report(merged_path)
+    reports.sort_counters()
+
+    # Visual summary on the terminal
+    print_visual_summary(
+        run_id=run_id,
+        json_files=json_files,
+        merged_path=merged_path,
+        merged_data=merged_data,
+        reports=reports,
+        long_summary=args.long_summary,
+        show_platforms=args.platforms,
+        show_failures=args.failures,
+        failures_limit=args.failures_limit,
+        show_timing=args.timing,
+        timing_limit=args.timing_limit,
+    )
+
+    # Persist machine-readable output
+    summary_data = {
+        "status": reports.status,
+        "platforms": reports.platforms,
+        "errors": reports.errors,
+    }
+    dump_to_json(Path(args.output), summary_data)
+    print(f"{C.DIM}Analysis summary written to: {args.output}{C.RESET}")
+
+    if args.output_csv:
+        dump_to_csv(Path(args.output_csv), reports.errors)
+        print(f"{C.DIM}CSV written to: {args.output_csv}{C.RESET}")
+
+    if args.output_md:
+        dump_markdown_table(Path(args.output_md), reports.errors)
+        print(f"{C.DIM}Markdown table written to: {args.output_md}{C.RESET}")
+
+
+if __name__ == "__main__":
+    main()
